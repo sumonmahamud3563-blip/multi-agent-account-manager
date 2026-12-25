@@ -1024,6 +1024,35 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
         "required": ["title", "content"]
       }
     }),
+    json!({
+      "name": "diehao_get_pool_status",
+      "description": "Inspect per-provider account pool health (healthy vs limited/logged-out counts and quota-ordered candidates) for failover routing.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "provider_id": { "type": "string", "description": "Optional provider filter (e.g. muse, hark, cue, dot, gemini, custom-flow, custom-elevenlabs)." }
+        }
+      }
+    }),
+    json!({
+      "name": "diehao_ask_provider_with_failover",
+      "description": "Send a prompt to the healthiest account for a provider (ordered by remaining quota). Automatically fails over to the next account when HTTP 429, rate limit, or quota exhaustion is detected.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "provider_id": { "type": "string", "description": "Target provider ID (e.g. muse, hark, cue, dot, custom-flow, custom-elevenlabs)." },
+          "prompt": { "type": "string", "description": "Prompt or instruction to send." },
+          "max_attempts": { "type": "number", "description": "Optional max failover attempts (default 5, range 1..10)." },
+          "wait_timeout_secs": { "type": "number", "description": "Optional per-attempt wait timeout in seconds (default 60, range 5..300)." },
+          "attachment_paths": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional local attachment paths (up to 6)."
+          }
+        },
+        "required": ["provider_id", "prompt"]
+      }
+    }),
   ];
   list.extend(diehao_studio_tools_to_mcp_list());
   list
@@ -1128,6 +1157,66 @@ fn resolve_target_account<'a>(
     (online_rank, used_pct)
   });
   Ok(candidates[0])
+}
+
+pub fn is_limit_or_quota_error(message: &str) -> bool {
+  let lower = message.to_ascii_lowercase();
+  const KEYWORDS: &[&str] = &[
+    "429",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "quota",
+    "limit reached",
+    "limit exceeded",
+    "daily limit",
+    "monthly limit",
+    "exhausted",
+    "depleted",
+    "insufficient",
+    "out of credits",
+    "credit",
+    "限额",
+    "额度",
+    "上限",
+    "已用尽",
+  ];
+  KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+fn ordered_failover_candidates<'a>(
+  accounts: &'a [AccountRecord],
+  provider_id: &str,
+  exclude_key: Option<&crate::storage::AccountKey>,
+) -> Vec<&'a AccountRecord> {
+  let mut candidates: Vec<&AccountRecord> = accounts
+    .iter()
+    .filter(|a| a.provider_id.as_str().eq_ignore_ascii_case(provider_id))
+    .filter(|a| a.auth_state != AuthState::LoggedOut)
+    .filter(|a| {
+      let ak = crate::storage::AccountKey {
+        provider_id: a.provider_id.clone(),
+        uuid: a.uuid.clone(),
+      };
+      !crate::storage::is_local_brain_channel_key(&ak)
+    })
+    .filter(|a| {
+      exclude_key
+        .map(|ex| !(ex.provider_id == a.provider_id && ex.uuid == a.uuid))
+        .unwrap_or(true)
+    })
+    .collect();
+  candidates.sort_by_key(|a| {
+    let online_rank = if a.auth_state == AuthState::Authenticated {
+      0u8
+    } else {
+      1u8
+    };
+    let used_pct = a.quota_percent.unwrap_or(50);
+    let depleted_rank = if used_pct >= 100 { 1u8 } else { 0u8 };
+    (depleted_rank, online_rank, used_pct, a.created_at_ms)
+  });
+  candidates
 }
 
 fn load_local_attachments_for_mcp(
@@ -1435,6 +1524,158 @@ async fn execute_diehao_mcp_tool_with_exclude(
         }
       }
       Ok(json!({ "count": items.len(), "accounts": items }))
+    }
+    "diehao_get_pool_status" => {
+      let snap = mgr.get_snapshot().await;
+      let provider_filter = args
+        .get("provider_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+      let mut by_provider: std::collections::BTreeMap<String, Vec<&AccountRecord>> =
+        std::collections::BTreeMap::new();
+      for acc in &snap.accounts {
+        let pid = acc.provider_id.as_str();
+        if let Some(pf) = provider_filter {
+          if !pid.eq_ignore_ascii_case(pf) {
+            continue;
+          }
+        }
+        by_provider.entry(pid.to_string()).or_default().push(acc);
+      }
+      let pools: Vec<Value> = by_provider
+        .into_iter()
+        .map(|(pid, accs)| {
+          let total = accs.len();
+          let healthy = accs
+            .iter()
+            .filter(|a| a.auth_state == AuthState::Authenticated && a.quota_percent.unwrap_or(0) < 100)
+            .count();
+          let depleted = accs
+            .iter()
+            .filter(|a| a.quota_percent.unwrap_or(0) >= 100)
+            .count();
+          let logged_out = accs
+            .iter()
+            .filter(|a| a.auth_state == AuthState::LoggedOut)
+            .count();
+          let ordered = ordered_failover_candidates(&snap.accounts, &pid, exclude_key);
+          let next_up = ordered.first().map(|a| {
+            json!({
+              "account_uuid": a.uuid,
+              "alias": a.alias,
+              "quota_percent": a.quota_percent
+            })
+          });
+          json!({
+            "provider_id": pid,
+            "total": total,
+            "healthy": healthy,
+            "depleted": depleted,
+            "logged_out": logged_out,
+            "next_account": next_up
+          })
+        })
+        .collect();
+      Ok(json!({ "pools": pools }))
+    }
+    "diehao_ask_provider_with_failover" => {
+      let provider_id = args
+        .get("provider_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing required parameter provider_id".to_string())?;
+      let prompt = args
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing required parameter prompt".to_string())?;
+      let max_attempts = args
+        .get("max_attempts")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(5)
+        .clamp(1, 10) as usize;
+      let wait_secs = args
+        .get("wait_timeout_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(60)
+        .clamp(5, 300);
+      let snap_before = mgr.get_snapshot().await;
+      let candidates: Vec<(String, String, String)> =
+        ordered_failover_candidates(&snap_before.accounts, provider_id, exclude_key)
+          .into_iter()
+          .take(max_attempts)
+          .map(|a| (a.provider_id.as_str().to_string(), a.uuid.clone(), a.alias.clone()))
+          .collect();
+      if candidates.is_empty() {
+        return Err(format!("No authenticated accounts available for provider '{provider_id}'"));
+      }
+      let mut attempts: Vec<Value> = Vec::new();
+      for (pid, target_uuid, target_alias) in candidates {
+        let attempt_args = json!({
+          "provider_id": pid,
+          "account_uuid": target_uuid,
+          "prompt": prompt,
+          "wait_timeout_secs": wait_secs,
+          "attachment_paths": args.get("attachment_paths").cloned().unwrap_or_else(|| json!([]))
+        });
+        match Box::pin(execute_diehao_mcp_tool_with_exclude(
+          app,
+          mgr,
+          tasks,
+          "diehao_ask_account",
+          &attempt_args,
+          exclude_key,
+        ))
+        .await
+        {
+          Ok(mut res) => {
+            let err_text = res
+              .get("error")
+              .and_then(|v| v.as_str())
+              .unwrap_or("")
+              .to_string();
+            let status_str = res.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            if (status_str == "error" || status_str == "needs_auth") && is_limit_or_quota_error(&err_text) {
+              attempts.push(json!({
+                "account_uuid": target_uuid,
+                "alias": target_alias,
+                "result": "rate_limited_or_quota",
+                "error": err_text
+              }));
+              continue;
+            }
+            attempts.push(json!({
+              "account_uuid": target_uuid,
+              "alias": target_alias,
+              "result": status_str
+            }));
+            if let Some(obj) = res.as_object_mut() {
+              obj.insert("failover_attempts".to_string(), json!(attempts));
+              obj.insert("failover_used".to_string(), json!(attempts.len() > 1));
+            }
+            return Ok(res);
+          }
+          Err(err) => {
+            let retryable = is_limit_or_quota_error(&err);
+            attempts.push(json!({
+              "account_uuid": target_uuid,
+              "alias": target_alias,
+              "result": if retryable { "rate_limited_or_quota" } else { "error" },
+              "error": err
+            }));
+            if !retryable {
+              return Err(err);
+            }
+          }
+        }
+      }
+      Err(format!(
+        "All failover attempts exhausted for provider '{provider_id}': {}",
+        serde_json::to_string(&attempts).unwrap_or_default()
+      ))
     }
     "diehao_ask_account" | "diehao_start_task" => {
       let prompt = args
@@ -2695,5 +2936,15 @@ done
     assert!(!stripped.contains("diehao_list_accounts"));
     assert!(stripped.contains("我先查一下账号再派发任务："));
     assert!(stripped.contains("稍等片刻。"));
+  }
+
+  #[test]
+  fn is_limit_or_quota_error_matches_expected_phrases() {
+    assert!(is_limit_or_quota_error("HTTP 429 Too Many Requests"));
+    assert!(is_limit_or_quota_error("Daily quota limit reached"));
+    assert!(is_limit_or_quota_error("账号额度已用尽"));
+    assert!(is_limit_or_quota_error("Insufficient credits on account"));
+    assert!(!is_limit_or_quota_error("Invalid JSON parameter"));
+    assert!(!is_limit_or_quota_error("Completed successfully"));
   }
 }
