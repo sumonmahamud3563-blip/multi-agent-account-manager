@@ -2598,6 +2598,8 @@ const CUSTOM_SITE_PRESETS: Array<{ name: string; shortName: string; entryUrl: st
   { name: "DeepSeek", shortName: "DS", entryUrl: "https://chat.deepseek.com/", allowedHosts: "" },
   { name: "Kimi", shortName: "Kimi", entryUrl: "https://kimi.moonshot.cn/", allowedHosts: "kimi.com" },
   { name: "Grok", shortName: "Grok", entryUrl: "https://grok.com/", allowedHosts: "x.ai, accounts.x.ai" },
+  { name: "Google Flow", shortName: "Flow", entryUrl: "https://labs.google/fx/tools/flow", allowedHosts: "labs.google, accounts.google.com" },
+  { name: "ElevenLabs", shortName: "11Labs", entryUrl: "https://elevenlabs.io/app", allowedHosts: "elevenlabs.io, api.elevenlabs.io, accounts.google.com" },
 ];
 
 function customProviderBadgeColor(providerId: string): string {
@@ -2810,7 +2812,7 @@ function syncNativeLanguage(): Promise<void> {
   const language = getLanguage();
   document.title = t("叠号");
   nativeLanguageUpdate = nativeLanguageUpdate
-    .then(() => invoke<void>("set_app_language", { language }))
+    .then(() => invoke<void>("set_app_language", { language: language === "bn" ? "en" : language }))
     .catch(() => {});
   return nativeLanguageUpdate;
 }
@@ -12544,6 +12546,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <select id="modal-language-select" class="modal-input setting-select">
           <option value="zh-CN" lang="zh-CN" ${getLanguage() === "zh-CN" ? "selected" : ""}>简体中文</option>
           <option value="en" lang="en" ${getLanguage() === "en" ? "selected" : ""}>English</option>
+          <option value="bn" lang="bn" ${getLanguage() === "bn" ? "selected" : ""}>বাংলা</option>
         </select>
       </label>
       <div class="appearance-section">
@@ -13413,6 +13416,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <button id="mcp-local-copy-cfg-btn" class="mini-btn" type="button">${tHtml("复制 Claude / Codex 配置")}</button>
         </div>
         ${localMcpSt?.lastError ? `<div class="mcp-test-err">${escapeHtml(localMcpSt.lastError)}</div>` : ""}
+        <div class="modal-hint" style="margin-top:8px;">
+          ${escapeHtml("Claude Custom Connector (ngrok):")} <code>ngrok http ${modal.localMcpPortDraft}</code> → paste HTTPS URL + <code>/mcp</code> and Bearer token.<br/>
+          ${escapeHtml("Failover MCP tools:")} <code>diehao_get_pool_status</code>, <code>diehao_ask_provider_with_failover</code>
+        </div>
       </div>
 
       <div class="mcp-section-box">
@@ -26077,7 +26084,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector<HTMLSelectElement>("#modal-language-select")?.addEventListener("change", (event) => {
     const value = (event.currentTarget as HTMLSelectElement).value;
-    if (value !== "zh-CN" && value !== "en") return;
+    if (value !== "zh-CN" && value !== "en" && value !== "bn") return;
     setLanguage(value);
     void syncNativeLanguage();
     rerenderPreservingScroll();
