@@ -1,0 +1,149 @@
+name: Build Custom Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish APK as a GitHub Release on this fork
+        type: boolean
+        default: true
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  android-custom:
+    name: Android Custom APK (arm64-v8a)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      NDK_VERSION: 28.2.13676358
+      BUILD_TOOLS: 36.0.0
+      SINGBOX_ANDROID_ABIS: arm64-v8a
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: z
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      CARGO_PROFILE_RELEASE_STRIP: "true"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: src-tauri/mobile-sing-box/go.sum
+      - name: Install Android SDK and NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+      - run: npm ci
+      - run: npm run tauri -- android init --ci --skip-targets-install
+      - name: Set localized Android launcher name
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          res_dir = pathlib.Path("src-tauri/gen/android/app/src/main/res")
+          en_strings = res_dir / "values" / "strings.xml"
+          txt = en_strings.read_text(encoding="utf-8")
+          for key in ("app_name", "main_activity_title"):
+              txt = re.sub(
+                  rf'(<string name="{key}">)[^<]*(</string>)',
+                  r'\1Diehao Hub\2',
+                  txt,
+              )
+          en_strings.write_text(txt, encoding="utf-8")
+          bn_dir = res_dir / "values-bn"
+          bn_dir.mkdir(parents=True, exist_ok=True)
+          (bn_dir / "strings.xml").write_text(txt, encoding="utf-8")
+          PY
+      - name: Pin Android compileSdk/targetSdk to 36
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
+          txt = p.read_text(encoding="utf-8")
+          txt = re.sub(r"\bcompileSdk\s*=\s*\d+", "compileSdk = 36", txt)
+          txt = re.sub(r"\btargetSdk\s*=\s*\d+", "targetSdk = 36", txt)
+          if "useLegacyPackaging" in txt:
+              txt = re.sub(r"useLegacyPackaging\s*=\s*true", "useLegacyPackaging = false", txt)
+          else:
+              txt = txt.replace(
+                  "    compileOptions {",
+                  "    packaging {\n        jniLibs {\n            useLegacyPackaging = false\n        }\n    }\n    compileOptions {",
+                  1,
+              )
+          p.write_text(txt, encoding="utf-8")
+          PY
+      - name: Patch AndroidManifest soft input mode
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          txt = p.read_text(encoding="utf-8")
+          if "android:windowSoftInputMode" not in txt:
+              txt = re.sub(
+                  r'(<activity\b[^>]*android:name="\.MainActivity")',
+                  r'\1\n            android:windowSoftInputMode="adjustResize"',
+                  txt,
+                  count=1,
+              )
+          if "android:largeHeap" not in txt:
+              txt = re.sub(
+                  r'(<application\b)',
+                  r'\1 android:largeHeap="true"',
+                  txt,
+                  count=1,
+              )
+          p.write_text(txt, encoding="utf-8")
+          PY
+      - name: Build installable debug-signed APK
+        run: |
+          ok=0
+          for attempt in 1 2 3; do
+            if npm run tauri -- android build --debug --apk --target aarch64 --ci; then
+              ok=1
+              break
+            fi
+            echo "Android debug APK build failed on attempt $attempt, retrying..." >&2
+            sleep 20
+          done
+          if [ "$ok" -ne 1 ]; then
+            exit 1
+          fi
+          debug_apk=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/debug/*.apk' | head -n 1)
+          : "${debug_apk:?Missing debug APK}"
+          cp "$debug_apk" "$RUNNER_TEMP/diehao-custom-hub-debug.apk"
+          ls -lh "$RUNNER_TEMP/diehao-custom-hub-debug.apk"
+      - name: Verify APK signature
+        run: |
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --verbose "$RUNNER_TEMP/diehao-custom-hub-debug.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diehao-custom-hub-android-apk
+          path: ${{ runner.temp }}/diehao-custom-hub-debug.apk
+          if-no-files-found: error
+      - name: Publish APK Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="custom-build-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" "$RUNNER_TEMP/diehao-custom-hub-debug.apk" \
+            --title "Diehao Custom Hub APK ($TAG)" \
+            --notes "Custom Android debug-signed APK (arm64-v8a) built from branch \`${GITHUB_REF_NAME}\` with MCP auto-failover tools, Google Flow & ElevenLabs presets, WireGuard/OpenVPN parser, ngrok instructions, and Bengali locale." \
+            --prerelease
